@@ -1,79 +1,68 @@
-name: Check MATLAB edge implementation
+name: Verify MATLAB lab results and functions
 on:
   push:
     branches: [lab04-edge-check]
-  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  inspect-edge:
+  verify-labs:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 18
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: matlab-actions/setup-matlab@v3
         with:
           release: R2025b
           products: Image_Processing_Toolbox
-      - name: Locate and call the installed edge function
-        uses: matlab-actions/run-command@v3
-        with:
-          command: >-
-            fprintf('MATLAB release: %s\n',version('-release'));
-            p=which('edge');
-            assert(~isempty(p),'Image Processing Toolbox edge not found');
-            which edge -all;
-            f=fopen(fullfile(getenv('GITHUB_WORKSPACE'),'edge-path.txt'),'w');
-            assert(f>=0);
-            fprintf(f,'%s\n',p);
-            fclose(f);
-            I=zeros(8);
-            I(:,5:end)=1;
-            [R,tr]=edge(I,'Roberts');
-            [L,tl]=edge(I,'zerocross',[],[0 1 0;1 -4 1;0 1 0]);
-            fprintf('Step image: Roberts pixels=%d, threshold=%.6g; zerocross pixels=%d, threshold=%.6g\n',nnz(R),tr,nnz(L),tl);
-      - name: Inspect readable source and record line references
+      - name: Prepare read-only checks of the watershed labels
         shell: bash
         run: |
           python - <<'PY'
           from pathlib import Path
+          src = Path('run_image_labs.m').read_text(encoding='utf-8-sig')
+          start = src.index("rng(52,'twister');")
+          stop = src.index('W = watershed(terrain);', start) + len('W = watershed(terrain);')
+          audit = "ids=unique(W(markers)); ids(ids==0)=[]; inside=unique(W(B)); inside(inside==0)=[]; bg=unique(W(~B)); bg(bg==0)=[]; fprintf('WATERSHED marker IDs=%s; inside-mask IDs=%s; background IDs=%s\\n',mat2str(ids(:)'),mat2str(inside(:)'),mat2str(bg(:)'));"
+          Path('audit_lab05.m').write_text(src[start:stop]+'\n'+audit+'\n')
+          PY
+      - name: Run the original image experiments and identify functions
+        uses: matlab-actions/run-command@v3
+        with:
+          command: >-
+            fprintf('RELEASE %s\n',version('-release'));
+            f=fopen('toolbox-paths.txt','w');
+            for n={'histeq','medfilt2','imgaussfilt'}, fprintf(f,'%s|%s\n',n{1},which(n{1})); end;
+            fclose(f);
+            run_image_labs([1 2 3 5],false);
+            audit_lab05;
+      - name: Record implementation line numbers and measured results
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import json
           import re
-          entry = Path(Path('edge-path.txt').read_text().strip())
-          print('Resolved file:', entry)
-          if not entry.is_file():
-              raise SystemExit('Resolved file does not exist')
-          source = entry if entry.suffix == '.m' else entry.with_suffix('.m')
-          if not source.is_file():
-              print('No readable .m file exists beside the resolved entry.')
-              raise SystemExit(0)
-          text = source.read_text(encoding='utf-8-sig', errors='replace')
-          print('Readable MATLAB source:', source)
-          markers = {
-              'Roberts method name': r'roberts',
-              'Roberts two-by-two masks': r'\[\s*1\s+0\s*;\s*0\s+-1\s*\]|\[\s*0\s+1\s*;\s*-1\s+0\s*\]',
-              'Zero-crossing method name': r'zerocross|zero.?cross',
-              'Filter operation': r'\b(?:imfilter|filter2|conv2)\s*\(',
-              'Sign operation': r'\bsign\s*\(',
-              'Threshold comparisons': r'(?:[<>]=?\s*\w*thresh|thresh\w*\s*[<>])',
+          patterns = {
+              'histeq': dict(histogram=r'\bimhist\s*\(', cumulative=r'\bcumsum\s*\(', mapping=r'\b(?:grayxform|interp1|imlut|createTransformationToScale)\s*\(|\btransformation\b'),
+              'medfilt2': dict(order_filter=r'ordfilt|medianfilter|medianFilter', padding=r'padarray|symmetric'),
+              'imgaussfilt': dict(kernel=r'gaussianKernel|gaussianFilter|fspecial', padding=r'padarray|padding', spatial_or_frequency=r'spatial|frequency|imfilter'),
           }
-          def summarize(file, content):
-              lines = content.splitlines()
-              print(f'File: {file.name}; readable lines: {len(lines)}')
-              for name, pattern in markers.items():
-                  found = [str(i) for i, line in enumerate(lines, 1)
-                           if not line.lstrip().startswith('%') and re.search(pattern, line, re.I)]
-                  print(f'{name}: ' + (', '.join(found) if found else 'no match'))
-              for i,line in enumerate(lines,1):
-                  if line.lstrip().startswith('%'):
-                      continue
-                  names = re.findall(r'(?:images\.internal\.\w+(?:\.\w+)*|\b\w*(?:roberts|zerocross|edgeimpl)\w*)\s*\(', line, re.I)
-                  if names:
-                      print(f'Named call at line {i}: ' + ', '.join(n.rstrip(' (') for n in names))
-          summarize(source, text)
-          for rel in ('private','../+images/+internal','../../+images/+internal','../../../+images/+internal'):
-              directory = (source.parent/rel).resolve()
-              if not directory.is_dir():
+          for line in Path('toolbox-paths.txt').read_text().splitlines():
+              name, path = line.split('|',1)
+              print('TOOLBOX', name, path)
+              assert path, name
+              s = Path(path).with_suffix('.m')
+              if not s.is_file():
+                  print('SOURCE_UNAVAILABLE',name)
                   continue
-              for helper in sorted(directory.glob('*.m')):
-                  if re.search(r'roberts|zerocross|^edgeImpl$|^computeEdges?$',helper.stem,re.I):
-                      summarize(helper, helper.read_text(encoding='utf-8-sig',errors='replace'))
+              lines = s.read_text(encoding='utf-8-sig',errors='replace').splitlines()
+              print('SOURCE', name, len(lines))
+              for marker, pattern in patterns[name].items():
+                  found=[str(i) for i,line in enumerate(lines,1) if not line.lstrip().startswith('%') and re.search(pattern,line,re.I)]
+                  print('LINES',name,marker,','.join(found))
+          for n in (1,2,3,5):
+              p=Path(f'results/lab{n:02d}/metrics.json')
+              print('METRICS',n,json.dumps(json.loads(p.read_text()),separators=(',',':')))
           PY
